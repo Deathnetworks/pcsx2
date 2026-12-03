@@ -9,6 +9,12 @@
 #include "PINE.h"
 #include "VMManager.h"
 #include "vtlb.h"
+#include "R5900.h"
+#include "IopMem.h"
+#include "GS.h"
+#include "GS/GSPng.h"
+#include "Input/InputManager.h"
+#include "Config.h"
 #include "common/Error.h"
 #include "common/Threading.h"
 
@@ -159,6 +165,19 @@ namespace PINEServer
 		MsgUUID = 0xD, /**< Returns the game UUID. */
 		MsgGameVersion = 0xE, /**< Returns the game verion. */
 		MsgStatus = 0xF, /**< Returns the emulator status. */
+		MsgPause = 0x10, /**< Pause the VM. */
+		MsgResume = 0x11, /**< Resume the VM. */
+		MsgFrameStep = 0x12, /**< Advance one frame while paused. */
+		MsgReadRegs = 0x13, /**< Read EE GPRs+HI+LO+PC+code (35 x u32). */
+		MsgScreenshot = 0x14, /**< Save a PNG screenshot; arg: u32 path_len + path bytes. */
+		MsgKey = 0x15, /**< Inject host keyboard key; args: u8 pressed, u32 key_code. */
+		MsgPadButton = 0x16, /**< Inject pad button; args: u8 generic_binding, u8 pressed. */
+		MsgBootISO = 0x17, /**< Shut down current VM and boot ISO/ELF at path; arg: u32 len + path. */
+		MsgShutdownVM = 0x18, /**< Shut the VM down. */
+		MsgIOPRead32 = 0x19, /**< Read IOP RAM; arg: u32 addr. */
+		MsgIOPWrite32 = 0x1A, /**< Write IOP RAM; args: u32 addr, u32 value. */
+		MsgMemSearch32 = 0x1B, /**< Scan EE RAM for u32 value; args: u32 start, u32 len, u32 value, u32 max_results. */
+		MsgWatch32 = 0x1C, /**< Poll u32 addr until it changes or timeout; args: u32 addr, u32 timeout_ms. */
 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
 	};
 
@@ -744,6 +763,208 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 
 				ToResultVector(ret_buffer, status, ret_cnt);
 				ret_cnt += 4;
+				break;
+			}
+			case MsgPause:
+			{
+				Host::RunOnCPUThread([] { VMManager::SetState(VMState::Paused); });
+				break;
+			}
+			case MsgResume:
+			{
+				Host::RunOnCPUThread([] { VMManager::SetState(VMState::Running); });
+				break;
+			}
+			case MsgFrameStep:
+			{
+				Host::RunOnCPUThread([] { VMManager::FrameAdvance(1); });
+				break;
+			}
+			case MsgReadRegs:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				// 32 GPR + HI + LO + PC + code = 35 u32
+				if (!SafetyChecks(buf_cnt, 0, ret_cnt, 35 * 4, buf_size)) [[unlikely]]
+					goto error;
+				for (u32 i = 0; i < 32; i++)
+				{
+					ToResultVector(ret_buffer, cpuRegs.GPR.r[i], ret_cnt);
+					ret_cnt += 4;
+				}
+				ToResultVector(ret_buffer, cpuRegs.HI, ret_cnt); ret_cnt += 4;
+				ToResultVector(ret_buffer, cpuRegs.LO, ret_cnt); ret_cnt += 4;
+				ToResultVector(ret_buffer, cpuRegs.pc, ret_cnt); ret_cnt += 4;
+				ToResultVector(ret_buffer, cpuRegs.code, ret_cnt); ret_cnt += 4;
+				break;
+			}
+			case MsgScreenshot:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 4, ret_cnt, 4, buf_size)) [[unlikely]]
+					goto error;
+				const u32 path_len = FromSpan<u32>(buf, buf_cnt);
+				buf_cnt += 4;
+				if (!SafetyChecks(buf_cnt, path_len, ret_cnt, 4, buf_size)) [[unlikely]]
+					goto error;
+				std::string path(reinterpret_cast<const char*>(&buf[buf_cnt]), path_len);
+				buf_cnt += path_len;
+				u32 w = 0, h = 0;
+				std::vector<u32> pixels;
+				bool ok = GSSaveSnapshotToMemory(0, 0, false, false, &w, &h, &pixels) &&
+					GSPng::Save(GSPng::RGBA_PNG, path, reinterpret_cast<const u8*>(pixels.data()),
+						w, h, w * 4, 6, true);
+				ToResultVector(ret_buffer, ok ? 1u : 0u, ret_cnt);
+				ret_cnt += 4;
+				break;
+			}
+			case MsgKey:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 1 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				const u8 pressed = FromSpan<u8>(buf, buf_cnt);
+				const u32 key_code = FromSpan<u32>(buf, buf_cnt + 1);
+				buf_cnt += 5;
+				Host::RunOnCPUThread([key_code, pressed] {
+					InputManager::InvokeEvents(InputManager::MakeHostKeyboardKey(key_code),
+						static_cast<float>(pressed));
+				});
+				break;
+			}
+			case MsgPadButton:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 2, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				const u8 binding = FromSpan<u8>(buf, buf_cnt);
+				const u8 pressed = FromSpan<u8>(buf, buf_cnt + 1);
+				buf_cnt += 2;
+				Host::RunOnCPUThread([binding, pressed] {
+					InputBindingKey key;
+					key.bits = 0;
+					key.source_type = InputSourceType::SDL;
+					key.source_index = 0;
+					key.source_subtype = InputSubclass::ControllerButton;
+					key.data = binding;
+					InputManager::InvokeEvents(key, static_cast<float>(pressed),
+						static_cast<GenericInputBinding>(binding));
+				});
+				break;
+			}
+			case MsgBootISO:
+			{
+				if (!SafetyChecks(buf_cnt, 4, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				const u32 path_len = FromSpan<u32>(buf, buf_cnt);
+				buf_cnt += 4;
+				if (!SafetyChecks(buf_cnt, path_len, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				std::string path(reinterpret_cast<const char*>(&buf[buf_cnt]), path_len);
+				buf_cnt += path_len;
+				Host::RunOnCPUThread([path] {
+					if (VMManager::HasValidVM())
+						VMManager::Shutdown(false);
+					VMBootParameters params;
+					params.filename = path;
+					VMManager::InitializeAsync(params, nullptr, nullptr);
+				});
+				break;
+			}
+			case MsgShutdownVM:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				Host::RunOnCPUThread([] { VMManager::Shutdown(false); });
+				break;
+			}
+			case MsgIOPRead32:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 4, ret_cnt, 4, buf_size)) [[unlikely]]
+					goto error;
+				const u32 a = FromSpan<u32>(buf, buf_cnt);
+				buf_cnt += 4;
+				ToResultVector(ret_buffer, iopMemRead32(a), ret_cnt);
+				ret_cnt += 4;
+				break;
+			}
+			case MsgIOPWrite32:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 8, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				const u32 a = FromSpan<u32>(buf, buf_cnt);
+				const u32 v = FromSpan<u32>(buf, buf_cnt + 4);
+				buf_cnt += 8;
+				iopMemWrite32(a, v);
+				break;
+			}
+			case MsgMemSearch32:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 16, ret_cnt, 4, buf_size)) [[unlikely]]
+					goto error;
+				const u32 start = FromSpan<u32>(buf, buf_cnt);
+				const u32 len = FromSpan<u32>(buf, buf_cnt + 4);
+				const u32 value = FromSpan<u32>(buf, buf_cnt + 8);
+				u32 max_results = FromSpan<u32>(buf, buf_cnt + 12);
+				buf_cnt += 16;
+				if (max_results > 4096)
+					max_results = 4096;
+				u32 found = 0;
+				// reply: u32 count, then count x u32 addresses (cap by return buffer)
+				u32 addr = start & ~3u;
+				const u32 end = start + len;
+				std::vector<u32> hits;
+				for (; addr < end && hits.size() < max_results; addr += 4)
+				{
+					bool ok = false;
+					const u32 v = vtlb_ramRead<mem32_t>(addr, &ok);
+					if (ok && v == value)
+						hits.push_back(addr);
+				}
+				if (!SafetyChecks(0, 0, ret_cnt, 4 + (u32)hits.size() * 4)) [[unlikely]]
+					goto error;
+				ToResultVector(ret_buffer, (u32)hits.size(), ret_cnt);
+				ret_cnt += 4;
+				for (u32 a : hits)
+				{
+					ToResultVector(ret_buffer, a, ret_cnt);
+					ret_cnt += 4;
+				}
+				break;
+			}
+			case MsgWatch32:
+			{
+				if (!VMManager::HasValidVM())
+					goto error;
+				if (!SafetyChecks(buf_cnt, 8, ret_cnt, 8, buf_size)) [[unlikely]]
+					goto error;
+				const u32 a = FromSpan<u32>(buf, buf_cnt);
+				u32 timeout_ms = FromSpan<u32>(buf, buf_cnt + 4);
+				buf_cnt += 8;
+				if (timeout_ms > 60000)
+					timeout_ms = 60000;
+				const u32 initial = vtlb_ramRead<mem32_t>(a);
+				u32 elapsed = 0;
+				u32 cur = initial;
+				while (elapsed < timeout_ms)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+					elapsed += 2;
+					cur = vtlb_ramRead<mem32_t>(a);
+					if (cur != initial)
+						break;
+				}
+				ToResultVector(ret_buffer, initial, ret_cnt); ret_cnt += 4;
+				ToResultVector(ret_buffer, cur, ret_cnt); ret_cnt += 4;
 				break;
 			}
 			default:
