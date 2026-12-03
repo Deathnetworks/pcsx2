@@ -1,0 +1,25 @@
+name: 🔧 PINE-MCP AppImage
+
+# Builds only the extended-PINE PCSX2 AppImage (pcsx2/PINE.cpp opcodes 0x10-0x1C).
+# Trigger: push to pine-mcp* branches, or manual dispatch on any branch.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "pine-mcp**"
+
+concurrency:
+  group: pine-mcp-appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_pine_mcp:
+    name: "PINE-MCP AppImage"
+    uses: ./.github/workflows/linux_build_qt.yml
+    with:
+      jobName: "PINE-MCP AppImage Build"
+      artifactPrefixName: "PCSX2-pine-mcp-linux-Qt-x64-appimage"
+      compiler: clang
+      cmakeflags: ""
+      buildAppImage: true
+    secrets: inherit
